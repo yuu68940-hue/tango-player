@@ -31,6 +31,10 @@ select,#jump{background:var(--card);border:0;border-radius:8px;padding:8px}
 #grid button{padding:10px 0;font-size:14px;border-radius:8px}
 #grid button.on{background:var(--accent);color:#fff}
 #setup{background:var(--card);border-radius:12px;padding:16px;margin-bottom:16px;line-height:1.7}
+#unlock{display:flex;gap:8px;margin:8px 0}
+#pw{flex:1;min-width:0;background:var(--bg);border:1px solid var(--sub);border-radius:8px;padding:10px}
+#dl{background:var(--accent);color:#fff}
+#dl:disabled{opacity:.5}
 #msg{color:var(--sub);font-size:13px;min-height:1.4em;text-align:center}
 .help{color:var(--sub);font-size:12px;line-height:1.8;margin-top:16px}
 @media (hover:none){.help{display:none}}
@@ -40,8 +44,17 @@ select,#jump{background:var(--card);border:0;border-radius:8px;padding:8px}
 <main>
   <div id="setup" hidden>
     <b>音声を取り込む（初回だけ）</b><br>
-    端末に保存したMP3をすべて選んでください。この端末内にだけ保存され、どこにも送信されません。<br>
-    <input type="file" id="files" accept="audio/mpeg,.mp3" multiple>
+    パスワードを入れてください。約104MBをダウンロードするので、Wi-Fiがおすすめです。
+    <form id="unlock">
+      <input id="pw" type="password" autocomplete="current-password" autocapitalize="none" spellcheck="false" placeholder="パスワード" required>
+      <button id="dl">取り込む</button>
+    </form>
+    <label><input type="checkbox" id="showpw"> 入力した文字を表示</label>
+    <div id="progress" role="status"></div>
+    <details>
+      <summary>端末内のMP3から取り込む場合</summary>
+      <input type="file" id="files" accept="audio/mpeg,.mp3" multiple>
+    </details>
   </div>
 
   <div id="num">001</div>
@@ -189,7 +202,7 @@ $('jump').onchange = () => {
   $('jump').value = ''; $('jump').blur();
 };
 document.addEventListener('keydown', e => {
-  if (e.ctrlKey || e.metaKey || e.altKey || e.target.id === 'jump') return;
+  if (e.ctrlKey || e.metaKey || e.altKey || e.target.closest?.('#jump, #setup')) return;
   const act = { ' ': toggle, ArrowLeft: () => skip(-STEP), ArrowRight: () => skip(STEP), ArrowUp: () => go(i - 1, !audio.paused), ArrowDown: () => go(i + 1, !audio.paused) }[e.key];
   if (!act) return;
   e.preventDefault();
@@ -231,10 +244,57 @@ $('files').onchange = async () => {
     blobs = Object.fromEntries(files.map(f => [f.name, f]));
     alert('端末に保存できませんでした。今回はそのまま使えますが、次回は選び直しになります。');
   }
+  finishImport();
+};
+function finishImport() {
   navigator.storage?.persist?.();
+  store('partial', '');
   $('setup').hidden = true; $('reimport').hidden = false;
   setTracks(Object.keys(blobs));
+}
+
+// ---- 暗号化した音声をダウンロードして取り込む ----
+async function download(password) {
+  const say = s => $('progress').textContent = s;
+  const get = async url => {
+    const r = await fetch(url, { cache: 'no-store' });
+    if (!r.ok) throw new Error('ダウンロードできません（' + url + '）');
+    return r;
+  };
+  say('準備中…');
+  const info = await (await get('data.json')).json();
+  const salt = Uint8Array.from(atob(info.salt), c => c.charCodeAt(0));
+  const text = new TextEncoder().encode(password.replace(/[\s-]/g, '').toLowerCase());
+  const base = await crypto.subtle.importKey('raw', text, 'PBKDF2', false, ['deriveKey']);
+  const key = await crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: info.iterations }, base, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+  for (const [k, part] of info.parts.entries()) {
+    say(`ダウンロード中… ${k + 1} / ${info.parts.length}（画面を開いたままにしてください）`);
+    const enc = await (await get(part.file)).arrayBuffer();
+    let plain;
+    try { plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: enc.slice(0, 12) }, key, enc.slice(12)); }
+    catch { throw new Error('パスワードが違うか、ファイルが壊れています'); }
+    const len = new DataView(plain).getUint32(0);
+    let at = 4 + len;
+    const files = JSON.parse(new TextDecoder().decode(new Uint8Array(plain, 4, len))).map(([name, size]) => {
+      const f = new File([new Uint8Array(plain, at, size)], name, { type: 'audio/mpeg' });
+      at += size;
+      return f;
+    });
+    store('partial', '1');
+    try { await saveFiles(files); } catch { throw new Error('端末に保存できません。空き容量を確認してください'); }
+  }
+  blobs = await readAll();
+  say('');
+  finishImport();
+}
+$('unlock').onsubmit = async e => {
+  e.preventDefault();
+  $('dl').disabled = true;
+  try { await download($('pw').value); $('pw').value = ''; }
+  catch (err) { $('progress').textContent = '取り込めませんでした：' + (err instanceof TypeError ? '通信を確認してください' : err.message); }
+  $('dl').disabled = false;
 };
+$('showpw').onchange = () => { $('pw').type = $('showpw').checked ? 'text' : 'password'; };
 $('reimport').onclick = () => { $('setup').hidden = false; scrollTo(0, 0); };
 
 (async () => {
@@ -247,8 +307,10 @@ $('reimport').onclick = () => { $('setup').hidden = false; scrollTo(0, 0); };
   }
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
   try { blobs = await readAll(); } catch { blobs = {}; }
-  if (Object.keys(blobs).length) { $('reimport').hidden = false; setTracks(Object.keys(blobs)); }
-  else $('setup').hidden = false;
+  const any = Object.keys(blobs).length > 0;
+  if (any) { $('reimport').hidden = false; setTracks(Object.keys(blobs)); }
+  // 未取り込み、または途中で止まったときは取り込み画面を出す
+  if (!any || load('partial')) $('setup').hidden = false;
 })();
 </script>
 </body>
