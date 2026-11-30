@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="単語帳">
+<link rel="manifest" href="manifest.webmanifest">
+<title>単語帳プレーヤー</title>
+<style>
+:root{--bg:#fff;--fg:#1c1c1e;--sub:#6b6b70;--card:#f1f1f4;--accent:#c4161c}
+@media (prefers-color-scheme:dark){:root{--bg:#121214;--fg:#f2f2f4;--sub:#a0a0a8;--card:#232327;--accent:#e5484d}}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--fg);font-family:system-ui,sans-serif;-webkit-tap-highlight-color:transparent}
+main{max-width:480px;margin:0 auto;padding:calc(16px + env(safe-area-inset-top)) 16px calc(24px + env(safe-area-inset-bottom))}
+button,select,input{font:inherit;color:inherit}
+button{background:var(--card);border:0;border-radius:12px;padding:12px;cursor:pointer;touch-action:manipulation}
+#num{font-size:64px;font-weight:700;text-align:center;font-variant-numeric:tabular-nums}
+#seek{width:100%;accent-color:var(--accent);height:32px}
+.times{display:flex;justify-content:space-between;color:var(--sub);font-size:13px}
+.row{display:grid;gap:8px;margin-top:10px}
+.main{grid-template-columns:1fr 1.4fr 1fr}
+.main button{height:88px;font-size:18px;font-weight:600}
+#play{background:var(--accent);color:#fff}
+.two{grid-template-columns:1fr 1fr}
+.opts{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;margin-top:16px;font-size:14px}
+select,#jump{background:var(--card);border:0;border-radius:8px;padding:8px}
+#jump{width:6.5em}
+#grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(52px,1fr));gap:6px;max-height:38vh;overflow:auto;margin-top:10px}
+#grid button{padding:10px 0;font-size:14px;border-radius:8px}
+#grid button.on{background:var(--accent);color:#fff}
+#setup{background:var(--card);border-radius:12px;padding:16px;margin-bottom:16px;line-height:1.7}
+#msg{color:var(--sub);font-size:13px;min-height:1.4em;text-align:center}
+.help{color:var(--sub);font-size:12px;line-height:1.8;margin-top:16px}
+@media (hover:none){.help{display:none}}
+</style>
+</head>
+<body>
+<main>
+  <div id="setup" hidden>
+    <b>音声を取り込む（初回だけ）</b><br>
+    端末に保存したMP3をすべて選んでください。この端末内にだけ保存され、どこにも送信されません。<br>
+    <input type="file" id="files" accept="audio/mpeg,.mp3" multiple>
+  </div>
+
+  <div id="num">001</div>
+  <input type="range" id="seek" min="0" max="1000" value="0" aria-label="再生位置">
+  <div class="times"><span id="cur">0:00</span><span id="dur">0:00</span></div>
+  <div id="msg" role="status"></div>
+
+  <div class="row main">
+    <button id="back">⏪ 5秒</button>
+    <button id="play">▶ 再生</button>
+    <button id="fwd">5秒 ⏩</button>
+  </div>
+  <div class="row two">
+    <button id="prev">⏮ 前の番号</button>
+    <button id="next">次の番号 ⏭</button>
+  </div>
+
+  <div class="opts">
+    <label>終わったら
+      <select id="mode"><option value="next">次へ進む</option><option value="one">同じ番号を繰り返す</option><option value="stop">止まる</option></select>
+    </label>
+    <label>速さ
+      <select id="rate"><option value="0.7">0.7倍</option><option value="0.85">0.85倍</option><option value="1" selected>1倍</option><option value="1.15">1.15倍</option><option value="1.3">1.3倍</option></select>
+    </label>
+    <label>番号へ移動 <input id="jump" type="number" min="1" max="800" inputmode="numeric" enterkeyhint="go"></label>
+  </div>
+
+  <div id="grid"></div>
+  <div class="help">キーボード： スペース＝再生/停止　←→＝5秒戻る/送る　↑↓＝前/次の番号</div>
+  <p><button id="reimport" hidden>音声を取り込み直す</button></p>
+</main>
+<audio id="audio" preload="auto"></audio>
+
+<script>
+const STEP = 5, TOTAL = 800;
+const $ = id => document.getElementById(id);
+const audio = $('audio');
+const pad = n => String(n).padStart(3, '0');
+const hosted = location.protocol.startsWith('http');
+let tracks = [], urls = {}, blobs = null, i = 0, pendingSeek = null, objUrl = null, dragging = false;
+
+const store = (k, v) => { try { localStorage.setItem('tango.' + k, v); } catch {} };
+const load = k => { try { return localStorage.getItem('tango.' + k); } catch { return null; } };
+
+// ---- 取り込んだ音声の保存（スマホ用） ----
+function db() {
+  return new Promise((ok, ng) => {
+    const r = indexedDB.open('tango', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('audio');
+    r.onsuccess = () => ok(r.result);
+    r.onerror = () => ng(r.error);
+  });
+}
+async function readAll() {
+  const d = await db();
+  return new Promise((ok, ng) => {
+    const out = {}, r = d.transaction('audio').objectStore('audio').openCursor();
+    r.onsuccess = () => { const c = r.result; if (!c) return ok(out); out[c.key] = c.value; c.continue(); };
+    r.onerror = () => ng(r.error);
+  });
+}
+async function saveFiles(files) {
+  const d = await db();
+  return new Promise((ok, ng) => {
+    const t = d.transaction('audio', 'readwrite');
+    for (const f of files) t.objectStore('audio').put(f, f.name);
+    t.oncomplete = ok;
+    t.onerror = t.onabort = () => ng(t.error);
+  });
+}
+
+// ---- 再生 ----
+function srcFor(name) {
+  if (!blobs) return '../' + name;
+  if (objUrl) URL.revokeObjectURL(objUrl);
+  return objUrl = URL.createObjectURL(blobs[name]);
+}
+// at: 開始秒。負の値は末尾から数える
+function go(n, autoplay, at = 0) {
+  if (!tracks.length) return;
+  i = (n + tracks.length) % tracks.length;
+  pendingSeek = at || null;
+  audio.src = srcFor(tracks[i]);
+  audio.playbackRate = audio.defaultPlaybackRate = +$('rate').value;
+  const label = tracks[i].replace(/\.mp3$/i, '');
+  $('num').textContent = label;
+  $('msg').textContent = '';
+  $('grid').querySelector('.on')?.classList.remove('on');
+  const b = $('grid').children[i];
+  if (b) { b.classList.add('on'); $('grid').scrollTop = b.offsetTop - $('grid').offsetTop - $('grid').clientHeight / 2; }
+  store('track', tracks[i]); store('time', 0);
+  if ('mediaSession' in navigator) navigator.mediaSession.metadata = new MediaMetadata({ title: label, artist: '単語帳' });
+  if (autoplay) start();
+}
+const start = () => audio.play().catch(e => { if (e.name !== 'AbortError') $('msg').textContent = '再生ボタンをもう一度押してください'; });
+const toggle = () => audio.paused ? start() : audio.pause();
+
+// 5秒送り・戻し。1つの音声が短いので番号の境目もまたぐ
+function skip(sec) {
+  if (!tracks.length) return;
+  if (pendingSeek !== null || !isFinite(audio.duration)) return;
+  const playing = !audio.paused && !audio.ended;
+  const t = audio.currentTime + sec;
+  if (t < 0) { if (i > 0) go(i - 1, playing, t); else audio.currentTime = 0; }
+  else if (t >= audio.duration) { if (i < tracks.length - 1) go(i + 1, playing, t - audio.duration); else audio.currentTime = audio.duration; }
+  else audio.currentTime = t;
+}
+
+const fmt = s => isFinite(s) ? Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0') : '0:00';
+function paint() {
+  $('cur').textContent = fmt(audio.currentTime);
+  $('dur').textContent = fmt(audio.duration);
+  if (!dragging) $('seek').value = audio.duration ? audio.currentTime / audio.duration * 1000 : 0;
+}
+audio.addEventListener('loadedmetadata', () => {
+  if (pendingSeek !== null) {
+    const t = pendingSeek < 0 ? audio.duration + pendingSeek : pendingSeek;
+    audio.currentTime = Math.min(Math.max(t, 0), Math.max(audio.duration - 0.1, 0));
+    pendingSeek = null;
+  }
+  paint();
+});
+audio.addEventListener('timeupdate', () => { paint(); if (audio.currentTime) store('time', audio.currentTime); });
+audio.addEventListener('play', () => $('play').textContent = '⏸ 停止');
+audio.addEventListener('pause', () => $('play').textContent = '▶ 再生');
+audio.addEventListener('error', () => { if (audio.src) $('msg').textContent = 'この音声を読み込めません：' + tracks[i]; });
+audio.addEventListener('ended', () => {
+  const m = $('mode').value;
+  if (m === 'one') { audio.currentTime = 0; start(); }
+  else if (m === 'next' && i < tracks.length - 1) go(i + 1, true);
+});
+
+$('play').onclick = toggle;
+$('back').onclick = () => skip(-STEP);
+$('fwd').onclick = () => skip(STEP);
+$('prev').onclick = () => go(i - 1, !audio.paused);
+$('next').onclick = () => go(i + 1, !audio.paused);
+$('seek').oninput = () => { dragging = true; };
+$('seek').onchange = () => { if (isFinite(audio.duration)) audio.currentTime = $('seek').value / 1000 * audio.duration; dragging = false; };
+$('rate').onchange = () => { audio.playbackRate = audio.defaultPlaybackRate = +$('rate').value; store('rate', $('rate').value); };
+$('mode').onchange = () => store('mode', $('mode').value);
+$('jump').onchange = () => {
+  const k = tracks.indexOf(pad(+$('jump').value) + '.mp3');
+  if (k >= 0) go(k, true); else if ($('jump').value) $('msg').textContent = 'その番号はありません';
+  $('jump').value = ''; $('jump').blur();
+};
+document.addEventListener('keydown', e => {
+  if (e.ctrlKey || e.metaKey || e.altKey || e.target.id === 'jump') return;
+  const act = { ' ': toggle, ArrowLeft: () => skip(-STEP), ArrowRight: () => skip(STEP), ArrowUp: () => go(i - 1, !audio.paused), ArrowDown: () => go(i + 1, !audio.paused) }[e.key];
+  if (!act) return;
+  e.preventDefault();
+  if (!(e.repeat && e.key === ' ')) act();
+});
+// ボタンにフォーカスが残るとスペースが二重に効くので外す
+document.addEventListener('click', e => e.target.closest('button')?.blur());
+
+// ロック画面・イヤホン・キーボードのメディアキー
+if ('mediaSession' in navigator) {
+  const h = { play: start, pause: () => audio.pause(), seekbackward: () => skip(-STEP), seekforward: () => skip(STEP), previoustrack: () => go(i - 1, true), nexttrack: () => go(i + 1, true) };
+  for (const [k, f] of Object.entries(h)) { try { navigator.mediaSession.setActionHandler(k, f); } catch {} }
+}
+
+function setTracks(list) {
+  tracks = list.sort();
+  const frag = document.createDocumentFragment();
+  tracks.forEach((name, k) => {
+    const b = document.createElement('button');
+    b.textContent = name.replace(/\.mp3$/i, '');
+    b.onclick = () => go(k, true);
+    frag.append(b);
+  });
+  $('grid').replaceChildren(frag);
+  const k = Math.max(tracks.indexOf(load('track')), 0);
+  const t = tracks[k] === load('track') ? +load('time') || 0 : 0;
+  go(k, false, t);
+}
+
+$('files').onchange = async () => {
+  const files = [...$('files').files].filter(f => /\.mp3$/i.test(f.name));
+  if (!files.length) return;
+  $('msg').textContent = '取り込み中…';
+  try {
+    await saveFiles(files);
+    blobs = await readAll();
+  } catch {
+    // 保存できない環境では、今回だけ選んだファイルを使う
+    blobs = Object.fromEntries(files.map(f => [f.name, f]));
+    alert('端末に保存できませんでした。今回はそのまま使えますが、次回は選び直しになります。');
+  }
+  navigator.storage?.persist?.();
+  $('setup').hidden = true; $('reimport').hidden = false;
+  setTracks(Object.keys(blobs));
+};
+$('reimport').onclick = () => { $('setup').hidden = false; scrollTo(0, 0); };
+
+(async () => {
+  if (load('mode')) $('mode').value = load('mode');
+  if (load('rate')) $('rate').value = load('rate');
+  if (!hosted) {
+    // PC：ひとつ上のフォルダのMP3をそのまま使う
+    setTracks(Array.from({ length: TOTAL }, (_, k) => pad(k + 1) + '.mp3'));
+    return;
+  }
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+  try { blobs = await readAll(); } catch { blobs = {}; }
+  if (Object.keys(blobs).length) { $('reimport').hidden = false; setTracks(Object.keys(blobs)); }
+  else $('setup').hidden = false;
+})();
+</script>
+</body>
+</html>
